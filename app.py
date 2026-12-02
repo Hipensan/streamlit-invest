@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -7,12 +8,23 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from rebalance_lab.backtest import CONTROL_TICKERS, MonthlyBacktester, build_equity_curves, evaluate_strategies, save_result_artifacts
+from quant_tools import render_asset_comparison, render_contribution_simulator
+from rebalance_lab.backtest import (
+    CONTROL_TICKERS,
+    RECOMMENDATION_COLUMNS,
+    RESULT_DATA_STATUS_FILE,
+    RESULT_SCHEMA_VERSION,
+    SIGNAL_RECOMMENDATIONS_FILE,
+    MonthlyBacktester,
+    build_equity_curves,
+    evaluate_strategies,
+    save_result_artifacts,
+)
 from rebalance_lab.data import fetch_sp500_snapshot, load_or_refresh_price_cache, persist_universe_snapshot
 from rebalance_lab.planner import build_purchase_plan
+from rebalance_lab.schedule import latest_completed_session
 from rebalance_lab.strategies import build_strategy_library
 from run_pipeline import build_eligibility_map
-from quant_tools import render_asset_comparison, render_contribution_simulator
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -20,22 +32,14 @@ OUTPUT_DIR = PROJECT_ROOT / "outputs"
 CACHE_DIR = OUTPUT_DIR / "cache"
 
 
-@st.cache_resource(show_spinner="S&P 500 종목 구성을 분석하고 있습니다...")
+@st.cache_resource(show_spinner="S&P 500 종목 구성을 분석하고 있습니다...", ttl=3600)
 def cached_fetch_sp500_snapshot():
     return fetch_sp500_snapshot()
 
 
-@st.cache_resource(show_spinner="주가 가격 정보를 로드하고 있습니다...", ttl=3600, max_entries=2)
-def cached_load_or_refresh_price_cache(tickers, start, end, cache_path, force_refresh):
-    if force_refresh:
-        st.cache_resource.clear()
-    return load_or_refresh_price_cache(
-        tickers=tickers,
-        start=start,
-        end=end,
-        cache_path=cache_path,
-        force_refresh=force_refresh,
-    )
+# Keep the existing callable name. Only the on-disk parquet is cached, not
+# the outcome of a Streamlit refresh attempt.
+cached_load_or_refresh_price_cache = load_or_refresh_price_cache
 
 
 def ensure_rebalance_frequency_column(frame: pd.DataFrame) -> pd.DataFrame:
@@ -124,14 +128,20 @@ def run_backtest(
     last_day = date.fromisoformat(end) if end else pd.Timestamp.now(tz="Asia/Seoul").date()
     if date.fromisoformat(start) >= last_day:
         raise ValueError("시작일은 종료일보다 앞서야 합니다.")
+    if force_refresh:
+        # A deliberate refresh also checks for newly added/removed members.
+        cached_fetch_sp500_snapshot.clear()
     universe_snapshot = cached_fetch_sp500_snapshot()
     persist_universe_snapshot(universe_snapshot, OUTPUT_DIR / "sp500_snapshot.csv")
+    universe_status = universe_snapshot.status()
 
     tickers = sorted(set(universe_snapshot.tickers + CONTROL_TICKERS))
+    # Parquet is the persistent price cache; don't memoize refresh failures.
     price_bundle = cached_load_or_refresh_price_cache(
         tickers=tickers,
         start=start,
-        # The download API excludes its end date. The date selected in the UI is inclusive.
+        # The UI's end date is inclusive. The price layer resolves the last
+        # completed NYSE session from this exclusive download boundary.
         end=(last_day + timedelta(days=1)).isoformat(),
         cache_path=CACHE_DIR / "price_history.parquet",
         force_refresh=force_refresh,
@@ -140,8 +150,10 @@ def run_backtest(
     close_prices = price_bundle.close_prices
     volume_prices = price_bundle.volume_prices
     if len(close_prices) < 2 or close_prices.empty:
-        raise ValueError("선택한 기간에 가격 데이터가 있는 거래일이 부족합니다. 기간을 변경해 주세요.")
+        raise ValueError(price_bundle.warning or "선택한 기간에 가격 데이터가 있는 거래일이 부족합니다. 기간을 변경해 주세요.")
     available_universe = [ticker for ticker in universe_snapshot.tickers if ticker in close_prices.columns]
+    if not available_universe or any(ticker not in close_prices.columns for ticker in CONTROL_TICKERS):
+        raise ValueError("S&P 500 종목 또는 SPY의 유효한 장 마감 가격 데이터가 부족합니다.")
     open_prices = open_prices.loc[:, available_universe + CONTROL_TICKERS]
     close_prices = close_prices.loc[:, available_universe + CONTROL_TICKERS]
     volume_prices = volume_prices.loc[:, available_universe + CONTROL_TICKERS]
@@ -168,7 +180,12 @@ def run_backtest(
         rebalance_frequencies=rebalance_frequencies,
         strategy_names=strategy_names,
     )
-    summary, top_n_summary, best_run = save_result_artifacts(backtester, runs, OUTPUT_DIR)
+    summary, top_n_summary, best_run = save_result_artifacts(
+        backtester, runs, OUTPUT_DIR,
+        price_warning=price_bundle.warning, recovered_quotes=price_bundle.recovered_quotes,
+        refresh_notice=price_bundle.refresh_notice,
+        universe_status=universe_status,
+    )
 
     results = {
         "requested_start": start,
@@ -177,6 +194,11 @@ def run_backtest(
         "strategy_names": strategy_names,
         "rebalance_contribution": rebalance_contribution,
         "latest_market_date": close_prices.index[-1].strftime("%Y-%m-%d"),
+        "price_warning": price_bundle.warning,
+        "refresh_notice": price_bundle.refresh_notice,
+        "recovered_quotes": price_bundle.recovered_quotes,
+        "requires_recalculation": False,
+        "universe_status": universe_status,
         "universe_size": len(available_universe),
         "backtester": backtester,
         "runs": runs,
@@ -187,6 +209,45 @@ def run_backtest(
         "equity_curves": build_equity_curves(backtester, runs),
     }
     return materialize_selected_results(results, summary.iloc[0], best_run)
+
+
+def _read_result_data_status(latest_market_date: str) -> dict:
+    try:
+        status = json.loads((OUTPUT_DIR / RESULT_DATA_STATUS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if (
+        isinstance(status, dict)
+        and status.get("latest_market_date") == latest_market_date
+        and status.get("schema_version") == RESULT_SCHEMA_VERSION
+    ):
+        return status
+    return {}
+
+
+def _valid_recommendations(frame: pd.DataFrame, as_of: str) -> bool:
+    return set(RECOMMENDATION_COLUMNS).issubset(frame.columns) and (
+        frame.empty or frame["as_of"].eq(as_of).all()
+    )
+
+
+def _read_confirmed_recommendations(
+    confirmed_dates: tuple[pd.Timestamp, pd.Timestamp] | None,
+    latest_recommendations: pd.DataFrame,
+) -> pd.DataFrame | None:
+    if confirmed_dates is None:
+        return None
+    as_of = confirmed_dates[0].date().isoformat()
+    try:
+        saved = pd.read_csv(OUTPUT_DIR / SIGNAL_RECOMMENDATIONS_FILE)
+        if _valid_recommendations(saved, as_of):
+            return saved
+    except (OSError, ValueError):
+        pass
+    # Older saved results can still contain the exact pending signal.
+    if not latest_recommendations.empty and _valid_recommendations(latest_recommendations, as_of):
+        return latest_recommendations.copy()
+    return None
 
 
 def load_existing_outputs() -> dict[str, object] | None:
@@ -203,19 +264,32 @@ def load_existing_outputs() -> dict[str, object] | None:
     if not all(path.exists() for path in required):
         return None
 
-    summary = ensure_rebalance_frequency_column(pd.read_csv(OUTPUT_DIR / "backtest_summary.csv"))
-    top_n_summary = ensure_rebalance_frequency_column(pd.read_csv(OUTPUT_DIR / "top_n_summary.csv"))
-    equity_curves = pd.read_csv(OUTPUT_DIR / "equity_curves.csv", index_col=0, parse_dates=True)
-    current_holdings = pd.read_csv(OUTPUT_DIR / "current_model_portfolio.csv")
-    latest_recommendations = pd.read_csv(OUTPUT_DIR / "latest_recommendations.csv")
-    monthly_portfolio_history = ensure_rebalance_frequency_column(
-        pd.read_csv(OUTPUT_DIR / "monthly_portfolio_history.csv")
+    try:
+        summary = ensure_rebalance_frequency_column(pd.read_csv(OUTPUT_DIR / "backtest_summary.csv"))
+        top_n_summary = ensure_rebalance_frequency_column(pd.read_csv(OUTPUT_DIR / "top_n_summary.csv"))
+        equity_curves = pd.read_csv(OUTPUT_DIR / "equity_curves.csv", index_col=0, parse_dates=True)
+        current_holdings = pd.read_csv(OUTPUT_DIR / "current_model_portfolio.csv")
+        latest_recommendations = pd.read_csv(OUTPUT_DIR / "latest_recommendations.csv")
+        monthly_portfolio_history = ensure_rebalance_frequency_column(
+            pd.read_csv(OUTPUT_DIR / "monthly_portfolio_history.csv")
+        )
+        trade_log = ensure_rebalance_frequency_column(pd.read_csv(OUTPUT_DIR / "trade_log.csv"))
+        rebalance_summary = ensure_rebalance_frequency_column(pd.read_csv(OUTPUT_DIR / "rebalance_summary.csv"))
+    except (OSError, ValueError):
+        return None
+    if summary.empty or "end_date" not in summary:
+        return None
+    best_row = summary.iloc[0]
+    latest_market_date = str(best_row["end_date"])
+    data_status = _read_result_data_status(latest_market_date)
+    confirmed_dates = get_saved_confirmed_signal_dates(best_row, rebalance_summary)
+    signal_recommendations = _read_confirmed_recommendations(confirmed_dates, latest_recommendations)
+    requires_recalculation = (
+        not data_status
+        or not (OUTPUT_DIR / SIGNAL_RECOMMENDATIONS_FILE).exists()
+        or (confirmed_dates is not None and signal_recommendations is None)
+        or not _valid_recommendations(latest_recommendations, latest_market_date)
     )
-    trade_log = ensure_rebalance_frequency_column(pd.read_csv(OUTPUT_DIR / "trade_log.csv"))
-    rebalance_summary = ensure_rebalance_frequency_column(pd.read_csv(OUTPUT_DIR / "rebalance_summary.csv"))
-    latest_market_date = str(summary.iloc[0]["end_date"])
-    if "as_of" in latest_recommendations.columns and not latest_recommendations.empty:
-        latest_market_date = str(latest_recommendations["as_of"].iloc[0])
 
     return {
         "requested_start": "",
@@ -227,19 +301,44 @@ def load_existing_outputs() -> dict[str, object] | None:
         if "strategy" in summary.columns
         else [],
         "latest_market_date": latest_market_date,
+        "price_warning": data_status.get("price_warning"),
+        "refresh_notice": data_status.get("refresh_notice"),
+        "universe_status": data_status.get("universe_status"),
+        "recovered_quotes": data_status.get("recovered_quotes", 0),
+        "requires_recalculation": requires_recalculation,
         "universe_size": None,
         "backtester": None,
         "runs": None,
         "summary": summary,
         "top_n_summary": top_n_summary,
-        "best_row": summary.iloc[0],
+        "best_row": best_row,
         "equity_curves": equity_curves,
         "current_holdings": current_holdings,
         "latest_recommendations": latest_recommendations,
+        "signal_recommendations": signal_recommendations,
+        "confirmed_signal_dates": confirmed_dates,
         "monthly_portfolio_history": monthly_portfolio_history,
         "trade_log": trade_log,
         "rebalance_summary": rebalance_summary,
     }
+
+
+def _next_rebalance_dates(row: pd.Series) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    if pd.notna(row.get("next_signal_date")) and pd.notna(row.get("next_effective_date")):
+        return pd.Timestamp(row["next_signal_date"]), pd.Timestamp(row["next_effective_date"])
+    return None
+
+
+def get_saved_confirmed_signal_dates(
+    row: pd.Series, rebalance_summary: pd.DataFrame
+) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    pending = _next_rebalance_dates(row)
+    if pending is not None and pending[0] <= pd.Timestamp(row["end_date"]):
+        return pending
+    if not rebalance_summary.empty and {"signal_date", "effective_date"}.issubset(rebalance_summary.columns):
+        last = rebalance_summary.iloc[-1]
+        return pd.Timestamp(last["signal_date"]), pd.Timestamp(last["effective_date"])
+    return None
 
 
 def pct(value: float) -> str:
@@ -298,15 +397,15 @@ def materialize_selected_results(results: dict[str, object], selected_row: pd.Se
         return selected
 
     backtester = results["backtester"]
-    backtester.set_rebalance_frequency(selected_run.rebalance_frequency)
     current_holdings = backtester.latest_holdings(selected_run)
-    ranking_date, ranking_frame = backtester.latest_ranking_snapshot(selected_run.strategy, selected_run.top_n)
-    ranking_frame.insert(0, "as_of", ranking_date.strftime("%Y-%m-%d"))
+    latest, confirmed_dates, signal = backtester.recommendation_snapshots(selected_run)
 
     selected = results.copy()
     selected["selected_row"] = selected_row
     selected["current_holdings"] = current_holdings
-    selected["latest_recommendations"] = ranking_frame
+    selected["latest_recommendations"] = latest
+    selected["confirmed_signal_dates"] = confirmed_dates
+    selected["signal_recommendations"] = signal
     selected["monthly_portfolio_history"] = selected_run.portfolio_history
     selected["trade_log"] = selected_run.trade_log
     selected["rebalance_summary"] = selected_run.rebalance_summary
@@ -317,10 +416,19 @@ def render_metric_strip(
     best_row: pd.Series,
     latest_market_date: str,
     universe_size: int | None,
-    next_rebalance_dates: tuple[pd.Timestamp, pd.Timestamp] | None = None
+    next_rebalance_dates: tuple[pd.Timestamp, pd.Timestamp] | None = None,
+    expected_market_date: pd.Timestamp | None = None,
 ) -> None:
     next_rebal_html = ""
     if next_rebalance_dates is not None:
+        signal, execution = next_rebalance_dates
+        actual_market_date = pd.Timestamp(latest_market_date)
+        if actual_market_date >= signal:
+            schedule_label = "📌 신호 확정 · 실행일 일봉 대기"
+        elif expected_market_date is not None and signal <= expected_market_date:
+            schedule_label = "⚠️ 신호일 경과 · 종가 데이터 갱신 필요"
+        else:
+            schedule_label = "📅 예정된 다음 리밸런싱"
         next_rebal_html = f"""
         <div style="
             font-size: 0.95rem;
@@ -333,7 +441,7 @@ def render_metric_strip(
             display: inline-block;
             border: 1px solid rgba(18, 106, 117, 0.15);
         ">
-            📅 예정된 다음 리밸런싱: 신호일 <strong>{next_rebalance_dates[0].strftime('%Y-%m-%d')}</strong> ➔ 실행일 <strong>{next_rebalance_dates[1].strftime('%Y-%m-%d')}</strong>
+            {schedule_label}: 신호일 <strong>{signal:%Y-%m-%d}</strong> ➔ 실행일 <strong>{execution:%Y-%m-%d}</strong> (미국 거래일)
         </div>
         """
 
@@ -598,17 +706,31 @@ def render_rebalance_explorer(
             )
 
 
-def render_recommendations(latest_recommendations: pd.DataFrame) -> None:
-    recommendations = latest_recommendations.copy()
-    if recommendations.empty:
-        st.info("추천 데이터가 없습니다.")
-        return
-    if "as_of" in recommendations.columns:
+def render_recommendations(
+    latest_recommendations: pd.DataFrame,
+    as_of: str | None = None,
+    confirmed: bool = False,
+) -> None:
+    recommendations = latest_recommendations
+    if as_of is None and "as_of" in recommendations.columns and not recommendations.empty:
+        as_of = str(recommendations["as_of"].iloc[0])
+    if as_of:
         st.caption(
-            f"신호 기준일: {recommendations['as_of'].iloc[0]} 종가 기준으로 종목을 평가합니다. "
-            "예정된 리밸런싱에서는 신호일 종가로 다시 평가하고 다음 거래일 시가에 모의 체결합니다."
+            f"기준일: {as_of} 미국 장 마감 종가. "
+            + ("예정된 신호일에 확정된 종목과 목표 비중입니다." if confirmed else
+               "최신 종가 기준 예상 순위이며 실제 리밸런싱 신호일의 선정 결과와 다를 수 있습니다.")
         )
-    display = recommendations[["ticker", "score", "latest_price", "ret_1m", "ret_3m", "ret_6m", "ret_12m", "selected"]].copy()
+    if recommendations.empty:
+        st.info("해당 기준일의 전략 조건을 만족하는 종목이 없습니다. "
+                "전략의 현금 보유 조건 또는 지표 계산에 필요한 과거 데이터 기간을 확인하세요.")
+        return
+    columns = ["ticker", "score", "latest_price", "ret_1m", "ret_3m", "ret_6m", "ret_12m", "selected"]
+    if not set(columns).issubset(recommendations.columns):
+        st.info("이전 저장 결과의 추천 항목이 부족합니다. 백테스트를 다시 실행하세요.")
+        return
+    display = recommendations[columns].copy()
+    if "target_weight" in recommendations:
+        display["target_weight"] = recommendations["target_weight"].map(pct)
     display["score"] = display["score"].map(lambda x: f"{x:,.4f}")
     display["latest_price"] = display["latest_price"].map(lambda x: f"{x:,.2f}")
     for column in ["ret_1m", "ret_3m", "ret_6m", "ret_12m"]:
@@ -623,6 +745,7 @@ def render_recommendations(latest_recommendations: pd.DataFrame) -> None:
             "ret_6m": "6개월",
             "ret_12m": "12개월",
             "selected": "현재선정",
+            "target_weight": "목표비중",
         }
     )
     st.dataframe(display, use_container_width=True, hide_index=True)
@@ -630,7 +753,8 @@ def render_recommendations(latest_recommendations: pd.DataFrame) -> None:
 
 def build_signal_target_holdings(latest_recommendations: pd.DataFrame, top_n: int) -> pd.DataFrame:
     recommendations = latest_recommendations
-    if recommendations.empty or "target_weight" not in recommendations:
+    required = {"ticker", "latest_price", "target_weight", "selected"}
+    if recommendations.empty or not required.issubset(recommendations.columns):
         return pd.DataFrame(columns=["ticker", "weight", "latest_price", "market_value"])
     selected = recommendations.loc[recommendations["selected"] & (recommendations["target_weight"] > 0)].head(top_n).copy()
     selected = selected.dropna(subset=["ticker", "latest_price"])
@@ -653,7 +777,7 @@ def render_buy_plan_section(
     plan, cash_left = build_purchase_plan(current_holdings=holdings_frame, budget=budget)
 
     if plan.empty:
-        st.info("매수 계획을 만들 수 없습니다.")
+        st.info(f"매수 대상 종목이 없거나 예산이 0입니다. 남는 현금: {num(cash_left)}")
         return
 
     invested = float(plan["actual_value"].sum())
@@ -703,6 +827,83 @@ def render_buy_plan_section(
 
 
 
+def render_recommendation_tab(
+    results: dict[str, object],
+    selected_row: pd.Series,
+    next_dates: tuple[pd.Timestamp, pd.Timestamp] | None,
+    expected_market_date: pd.Timestamp,
+    stale_prices: bool,
+) -> None:
+    latest_date = str(results["latest_market_date"])
+    latest_recommendations = results["latest_recommendations"]
+    confirmed_dates = results.get("confirmed_signal_dates")
+    confirmed_recommendations = results.get("signal_recommendations")
+    awaiting_signal = (
+        next_dates is not None
+        and pd.Timestamp(latest_date) < next_dates[0] <= expected_market_date
+    )
+    if awaiting_signal:
+        st.warning(f"{next_dates[0]:%Y-%m-%d} 신호일은 지났지만 해당일 종가가 아직 확보되지 않았습니다. "
+                   "이전 순위를 이번 확정 신호로 표시하지 않습니다.")
+
+    options = ["최신 종가 기준 예상"]
+    if confirmed_dates is not None and confirmed_recommendations is not None and not awaiting_signal:
+        options.insert(0, "최근 확정 리밸런싱 신호")
+    basis = st.radio("추천 기준", options, horizontal=True, key="recommendation_basis")
+    confirmed = basis == "최근 확정 리밸런싱 신호"
+    recommendations = confirmed_recommendations if confirmed else latest_recommendations
+    signal_as_of = confirmed_dates[0].date().isoformat() if confirmed else latest_date
+    if confirmed:
+        execution = confirmed_dates[1]
+        status = (
+            "실행일 일봉 반영 전이므로 모델 매매 로그는 아직 이전 체결까지 표시됩니다."
+            if execution > pd.Timestamp(latest_date)
+            else "실행일 이후에도 이 신호일의 종목과 비중을 그대로 확인할 수 있습니다."
+        )
+        st.caption(f"확정 신호일: {signal_as_of} · 예정 체결일: {execution:%Y-%m-%d} 미국 장 시가. {status}")
+    elif confirmed_dates is not None and confirmed_recommendations is None and not awaiting_signal:
+        st.caption("이전 저장 결과에는 신호일별 확정 순위가 없습니다. 백테스트를 새로 실행하면 확인할 수 있습니다.")
+
+    left, right = st.columns([1.1, 1.0])
+    with left:
+        st.subheader("확정 신호 종목" if confirmed else "최신 종가 기준 예상 추천")
+        render_recommendations(recommendations, as_of=signal_as_of, confirmed=confirmed)
+    with right:
+        st.subheader("매수 계획")
+        if stale_prices or results.get("requires_recalculation"):
+            st.info("최신 장 마감 가격을 확보하기 전에는 현재 매수 계획을 표시하지 않습니다.")
+            return
+        budget = st.number_input("현재 보유 금액", min_value=0.0, value=10_000.0, step=1000.0)
+        rebalance_summary = results["rebalance_summary"]
+        last_trade_date = (
+            str(rebalance_summary["effective_date"].iloc[-1])
+            if not rebalance_summary.empty and "effective_date" in rebalance_summary.columns
+            else "N/A"
+        )
+        render_buy_plan_section(
+            holdings_frame=results["current_holdings"],
+            budget=budget,
+            title="마지막 실제 체결 포트폴리오 기준",
+            caption=f"마지막 실행일은 {last_trade_date} 입니다. 실제로 마지막 리밸런싱이 체결된 포트폴리오를 기준으로 계산합니다.",
+            key_suffix="actual",
+        )
+        if "target_weight" not in recommendations:
+            st.info("이전 결과에는 전략의 목표 비중이 없습니다. 백테스트를 다시 실행하면 추천 매수 계획을 계산합니다.")
+            return
+        signal_holdings = build_signal_target_holdings(recommendations, top_n=int(selected_row["top_n"]))
+        render_buy_plan_section(
+            holdings_frame=signal_holdings,
+            budget=budget,
+            title="확정 신호 기준 전략 매수 계획" if confirmed else "최신 종가 기준 예상 매수 계획",
+            caption=(
+                f"기준일: {signal_as_of} 종가 및 전략 목표 비중. "
+                + ("실제 매매는 다음 거래일 시가이므로 실제 주수와 가격은 달라질 수 있습니다."
+                   if confirmed else "다음 예정 신호일에는 선정 종목과 비중이 달라질 수 있습니다.")
+            ),
+            key_suffix="recommended",
+        )
+
+
 def render_downloads(results: dict[str, object]) -> None:
     st.subheader("파일 내려받기")
     st.caption("전체 결과와 Top N 요약은 모든 조합을 포함합니다. 포트폴리오·추천·거래 내역은 화면에서 선택한 조합 기준입니다.")
@@ -725,6 +926,62 @@ def render_downloads(results: dict[str, object]) -> None:
                 mime="text/csv",
                 use_container_width=True,
             )
+
+
+def needs_price_update(results: dict[str, object] | None, expected: pd.Timestamp) -> bool:
+    latest = pd.to_datetime(results.get("latest_market_date"), errors="coerce") if results is not None else pd.NaT
+    return pd.isna(latest) or latest < expected
+
+
+def render_price_status(results: dict[str, object], expected: pd.Timestamp) -> bool:
+    stale = needs_price_update(results, expected)
+    if stale:
+        st.warning(
+            f"가격/결과 갱신 필요 · 마지막 유효 데이터: {results.get('latest_market_date', '')} / "
+            f"필요한 장 마감 기준일: {expected:%Y-%m-%d}. "
+            "현재 결과는 과거 참고용입니다. 왼쪽의 백테스트 실행으로 갱신하세요."
+        )
+    elif results.get("requires_recalculation"):
+        st.warning("현재는 가격 유효성 검사가 추가되기 전에 저장한 결과입니다. "
+                   "백테스트를 다시 실행해 장 마감 데이터와 신호를 확인하세요.")
+    warning = results.get("price_warning")
+    notice = results.get("refresh_notice")
+    # Compatibility with an already loaded/saved result from the old status
+    # format: a standalone failed re-download message did not mean the cached
+    # prices were stale. Additional coverage warnings still remain warnings.
+    if (
+        isinstance(warning, str) and not stale and not results.get("requires_recalculation")
+        and warning.startswith("가격 데이터 갱신 실패 (")
+        and warning.endswith("기존 캐시를 사용합니다.")
+    ):
+        notice = (
+            f"요청 기준일({expected:%Y-%m-%d})까지 유효한 데이터가 확보되어 계산은 정상입니다. 추가 조회 안내: {warning}"
+        )
+        warning = None
+    if warning:
+        st.warning(warning)
+    if notice:
+        st.info(notice)
+    if results.get("recovered_quotes"):
+        st.caption(f"일봉 종가가 누락된 {results['recovered_quotes']}개 종목은 "
+                   "Yahoo Finance의 해당 정규장 마감 시각 시세로 보완했습니다.")
+    universe_status = results.get("universe_status")
+    if isinstance(universe_status, dict) and universe_status:
+        verified_at = universe_status.get("verified_at") or "마지막 온라인 확인 시각 기록 없음"
+        st.caption(
+            f"S&P 500 목록 · {universe_status.get('count')}개 종목 · "
+            f"출처: {'Wikipedia' if universe_status.get('source') == 'wikipedia' else '저장된 목록'} · 확인: {verified_at}"
+        )
+        if universe_status.get("warning"):
+            st.warning(universe_status["warning"])
+    return stale
+
+
+def _consume_force_refresh() -> None:
+    # A force refresh is a one-time request, not a setting to re-download all
+    # ten years of prices each time the user changes a backtest parameter.
+    st.session_state["force_refresh_once"] = bool(st.session_state.get("force_price_refresh", False))
+    st.session_state["force_price_refresh"] = False
 
 
 def render_rebalance_lab() -> None:
@@ -759,9 +1016,12 @@ def render_rebalance_lab() -> None:
         "여러 리밸런싱 전략과 주기를 백테스트하고, 현재 추천 종목과 실제 매매 로그, 예산별 매수 계획까지 한 화면에서 확인합니다."
     )
 
+    today = pd.Timestamp.now(tz="Asia/Seoul").date()
     with st.sidebar:
         st.subheader("실행 설정")
-        start_value, end_value = render_backtest_period(pd.Timestamp.now(tz="Asia/Seoul").date())
+        start_value, end_value = render_backtest_period(today)
+        expected_market_date = latest_completed_session(end_value)
+        st.caption(f"미국 증시의 완료된 장 마감 기준일: {expected_market_date:%Y-%m-%d}")
         top_n_text = st.text_input(
             "Top N 목록",
             value="5",
@@ -819,18 +1079,41 @@ def render_rebalance_lab() -> None:
             value=30,
             help="주기의 마지막 뉴욕증시 거래일에서 달력 기준으로 앞당길 일수입니다. 휴장일이면 직전 거래일을 신호일로 사용합니다.",
         )
-        force_refresh = st.checkbox("가격 캐시 강제 새로고침", value=False)
-        run_clicked = st.button("백테스트 실행", use_container_width=True, type="primary")
+        st.checkbox(
+            "가격 캐시 강제 새로고침", value=False, key="force_price_refresh",
+            help="다음 실행에 한 번만 적용합니다. 구성 종목 목록과 가격을 다시 조회하며, 평소에는 체크하지 않아도 됩니다.",
+        )
+        run_clicked = st.button(
+            "백테스트 실행", use_container_width=True, type="primary",
+            key="run_backtest_button", on_click=_consume_force_refresh,
+        )
+        force_refresh = bool(st.session_state.pop("force_refresh_once", False)) and run_clicked
         load_clicked = st.button("기존 결과 불러오기", use_container_width=True)
+        st.caption("종료일이 오늘이면 오래된 결과를 현재 실행 설정으로 최신 장 마감 기준까지 자동 갱신합니다. "
+                   "갱신 실패 시 백테스트 실행 버튼으로 다시 시도할 수 있습니다.")
 
     if "results" not in st.session_state:
         existing = load_existing_outputs()
         if existing is not None:
             st.session_state["results"] = existing
 
-    if run_clicked:
-        if "selected_combination_label" in st.session_state:
+    # Only attempt one automatic refresh per completed market date, so a failed
+    # download does not repeat on every tab, budget or strategy widget change.
+    # Explicitly loaded snapshots and historical backtests remain historical.
+    refresh_key = expected_market_date.date().isoformat()
+    automatic_refresh = (
+        not run_clicked and not load_clicked and end_value == today
+        and st.session_state.get("results_live", True)
+        and (needs_price_update(st.session_state.get("results"), expected_market_date)
+             or st.session_state.get("results", {}).get("requires_recalculation", False))
+        and st.session_state.get("price_refresh_attempted") != refresh_key
+    )
+    if run_clicked or automatic_refresh:
+        if run_clicked and "selected_combination_label" in st.session_state:
             del st.session_state["selected_combination_label"]
+        st.session_state["price_refresh_attempted"] = refresh_key
+        if automatic_refresh:
+            st.info(f"{refresh_key} 미국 장 마감 기준으로 오래된 결과를 자동 갱신합니다.")
         try:
             top_n_values = parse_top_n_text(top_n_text)
             rebalance_frequencies = parse_frequency_text(frequency_text)
@@ -852,7 +1135,11 @@ def render_rebalance_lab() -> None:
                     allocation_override=allocation_override,
                     hybrid_weights=hybrid_weights,
                 )
-            st.success("백테스트가 완료되었습니다.")
+            st.session_state["results_live"] = end_value == today
+            if needs_price_update(st.session_state["results"], expected_market_date):
+                st.warning("백테스트는 계산되었으나 최신 장 마감 데이터 갱신이 완료되지 않았습니다.")
+            else:
+                st.success("백테스트가 완료되었습니다.")
         except Exception as exc:
             st.error(f"백테스트 실행 중 오류가 발생했습니다: {exc}")
 
@@ -864,6 +1151,7 @@ def render_rebalance_lab() -> None:
             st.warning("저장된 결과가 없습니다. 먼저 백테스트를 실행하세요.")
         else:
             st.session_state["results"] = existing
+            st.session_state["results_live"] = False
             st.success("저장된 결과를 불러왔습니다.")
 
     results = st.session_state.get("results")
@@ -913,23 +1201,24 @@ def render_rebalance_lab() -> None:
             st.warning("이 결과는 이전 계산 방식으로 저장되었습니다. 수정된 성과와 목표 비중은 백테스트를 다시 실행하면 표시됩니다.")
         st.info("현재는 저장된 결과만 불러온 상태라 최고 조합 기준만 볼 수 있습니다. 조합 선택은 앱에서 백테스트를 새로 실행하면 사용할 수 있습니다.")
 
-    next_rebal_dates = None
     latest_mkt_date_str = str(view_results.get("latest_market_date", ""))
-    if pd.notna(selected_row.get("next_signal_date")) and pd.notna(selected_row.get("next_effective_date")):
-        next_rebal_dates = (
-            pd.Timestamp(selected_row["next_signal_date"]),
-            pd.Timestamp(selected_row["next_effective_date"]),
-        )
-    elif view_results.get("backtester") is not None:
-        next_rebal_dates = view_results["backtester"].get_next_scheduled_rebalance()
-    else:
-        st.caption("이전 결과에는 실행 당시의 다음 일정이 저장되어 있지 않습니다. 백테스트를 실행하면 예정일이 표시됩니다.")
+    # A deliberately chosen past end date is not a stale live result.
+    display_end = view_results.get("requested_end") if not st.session_state.get("results_live", True) else None
+    display_expected = latest_completed_session(display_end)
+    stale_prices = render_price_status(view_results, display_expected)
+    next_rebal_dates = _next_rebalance_dates(selected_row)
+    if next_rebal_dates is None:
+        if view_results.get("backtester") is not None:
+            next_rebal_dates = view_results["backtester"].get_next_scheduled_rebalance()
+        else:
+            st.caption("이전 결과에는 실행 당시의 다음 일정이 저장되어 있지 않습니다. 백테스트를 실행하면 예정일이 표시됩니다.")
 
     render_metric_strip(
         selected_row,
         latest_mkt_date_str,
         view_results.get("universe_size"),
-        next_rebal_dates
+        next_rebal_dates,
+        display_expected,
     )
     st.caption(
         "비교한 주기: " + ", ".join(frequency_label(value) for value in results.get("rebalance_frequencies", ["monthly"]))
@@ -938,10 +1227,11 @@ def render_rebalance_lab() -> None:
         st.caption("비교한 전략: " + ", ".join(results["strategy_names"]))
 
     active_tab = st.radio(
-        "",
+        "연구실 보기",
         options=["개요", "추천 및 매수 계획", "리밸런싱 로그", "전체 결과"],
         horizontal=True,
-        key="main_rebalance_active_tab"
+        key="main_rebalance_active_tab",
+        label_visibility="collapsed",
     )
 
     if active_tab == "개요":
@@ -964,48 +1254,7 @@ def render_rebalance_lab() -> None:
         render_holdings(view_results["current_holdings"])
 
     elif active_tab == "추천 및 매수 계획":
-        left, right = st.columns([1.1, 1.0])
-        with left:
-            st.subheader("최신 추천 종목")
-            render_recommendations(view_results["latest_recommendations"])
-        with right:
-            st.subheader("매수 계획")
-            budget = st.number_input("현재 보유 금액", min_value=0.0, value=10_000.0, step=1000.0)
-            rebalance_summary = view_results["rebalance_summary"]
-            last_trade_date = (
-                str(rebalance_summary["effective_date"].iloc[-1])
-                if not rebalance_summary.empty and "effective_date" in rebalance_summary.columns
-                else "N/A"
-            )
-            signal_as_of = (
-                str(view_results["latest_recommendations"]["as_of"].iloc[0])
-                if "as_of" in view_results["latest_recommendations"].columns and not view_results["latest_recommendations"].empty
-                else "N/A"
-            )
-            render_buy_plan_section(
-                holdings_frame=view_results["current_holdings"],
-                budget=budget,
-                title="마지막 실제 체결 포트폴리오 기준",
-                caption=f"마지막 실행일은 {last_trade_date} 입니다. 실제로 마지막 리밸런싱이 체결된 포트폴리오를 기준으로 계산합니다.",
-                key_suffix="actual",
-            )
-            if "target_weight" not in view_results["latest_recommendations"]:
-                st.info("이전 결과에는 전략의 목표 비중이 없습니다. 백테스트를 다시 실행하면 추천 매수 계획을 계산합니다.")
-                return
-            signal_holdings = build_signal_target_holdings(
-                view_results["latest_recommendations"],
-                top_n=int(selected_row["top_n"]),
-            )
-            render_buy_plan_section(
-                holdings_frame=signal_holdings,
-                budget=budget,
-                title="최신 종가 기준 전략 매수 계획",
-                caption=(
-                    f"신호 기준일은 {signal_as_of} 종가입니다. "
-                    "해당 종가로 계산한 전략 목표 비중을 사용하며, 다음 예정 신호일에는 선정 종목과 비중이 달라질 수 있습니다."
-                ),
-                key_suffix="recommended",
-            )
+        render_recommendation_tab(view_results, selected_row, next_rebal_dates, display_expected, stale_prices)
 
     elif active_tab == "리밸런싱 로그":
         st.subheader("리밸런싱 실행 내역")

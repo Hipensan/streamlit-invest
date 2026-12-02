@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +15,14 @@ from rebalance_lab.strategies import Strategy, build_strategy_library
 
 
 CONTROL_TICKERS = ["SPY"]
+SIGNAL_RECOMMENDATIONS_FILE = "rebalance_signal_recommendations.csv"
+RESULT_DATA_STATUS_FILE = "result_data_status.json"
+RESULT_SCHEMA_VERSION = 1
+RECOMMENDATION_COLUMNS = (
+    "as_of", "ticker", "score", "target_weight", "latest_price",
+    "ret_1m", "ret_3m", "ret_6m", "ret_12m", "vol_3m",
+    "rel_volume_1m", "drawdown_6m", "selected",
+)
 
 
 def _wilder_rsi(prices: pd.DataFrame, period: int = 14) -> pd.DataFrame:
@@ -851,23 +860,49 @@ class MonthlyBacktester:
         )
         return pd.DataFrame(rows)
 
+    def ranking_snapshot(self, strategy: Strategy, top_n: int, signal_date: pd.Timestamp) -> pd.DataFrame:
+        selected, score = self.select_target_tickers(strategy=strategy, date=signal_date, top_n=top_n)
+        frame = pd.DataFrame({"ticker": score.index, "score": score.values})
+        frame["target_weight"] = frame["ticker"].map(self._build_target_weights(strategy, selected, signal_date)).fillna(0.0)
+        frame["latest_price"] = self.close_prices.loc[signal_date, frame["ticker"]].values
+        frame["ret_1m"] = self.ret_21.loc[signal_date, frame["ticker"]].values
+        frame["ret_3m"] = self.ret_63.loc[signal_date, frame["ticker"]].values
+        frame["ret_6m"] = self.ret_126.loc[signal_date, frame["ticker"]].values
+        frame["ret_12m"] = self.ret_252.loc[signal_date, frame["ticker"]].values
+        frame["vol_3m"] = self.vol_63.loc[signal_date, frame["ticker"]].values
+        frame["rel_volume_1m"] = self.rel_volume_21.loc[signal_date, frame["ticker"]].values
+        frame["drawdown_6m"] = frame["ticker"].map(self._max_drawdown_126(signal_date, frame["ticker"]))
+        frame["selected"] = frame["ticker"].isin(selected)
+        frame.insert(0, "as_of", signal_date.date().isoformat())
+        return frame.head(max(top_n, 20)).reset_index(drop=True)
+
     def latest_ranking_snapshot(self, strategy: Strategy, top_n: int) -> tuple[pd.Timestamp, pd.DataFrame]:
         latest_date = self.close_prices.index[-1]
-        selected, score = self.select_target_tickers(strategy=strategy, date=latest_date, top_n=top_n)
-        frame = pd.DataFrame({"ticker": score.index, "score": score.values})
-        frame["target_weight"] = frame["ticker"].map(self._build_target_weights(strategy, selected, latest_date)).fillna(0.0)
-        if frame.empty:
-            return latest_date, frame
-        frame["latest_price"] = self.close_prices.loc[latest_date, frame["ticker"]].values
-        frame["ret_1m"] = self.ret_21.loc[latest_date, frame["ticker"]].values
-        frame["ret_3m"] = self.ret_63.loc[latest_date, frame["ticker"]].values
-        frame["ret_6m"] = self.ret_126.loc[latest_date, frame["ticker"]].values
-        frame["ret_12m"] = self.ret_252.loc[latest_date, frame["ticker"]].values
-        frame["vol_3m"] = self.vol_63.loc[latest_date, frame["ticker"]].values
-        frame["rel_volume_1m"] = self.rel_volume_21.loc[latest_date, frame["ticker"]].values
-        frame["drawdown_6m"] = frame["ticker"].map(self._max_drawdown_126(latest_date, frame["ticker"]))
-        frame["selected"] = frame["ticker"].isin(selected)
-        return latest_date, frame.head(max(top_n, 20)).reset_index(drop=True)
+        # Keep the existing public return format for callers of this method.
+        return latest_date, self.ranking_snapshot(strategy, top_n, latest_date).drop(columns="as_of")
+
+    def recommendation_snapshots(
+        self, run: StrategyRun,
+    ) -> tuple[pd.DataFrame, tuple[pd.Timestamp, pd.Timestamp] | None, pd.DataFrame | None]:
+        """Build preview and confirmed rankings consistently for display and export."""
+        self.set_rebalance_frequency(run.rebalance_frequency)
+        latest_date = self.close_prices.index[-1]
+        latest = self.ranking_snapshot(run.strategy, run.top_n, latest_date)
+        confirmed = self.get_latest_confirmed_rebalance()
+        if confirmed is None:
+            return latest, None, None
+        signal_date, _ = confirmed
+        signal = (
+            latest.copy() if signal_date == latest_date
+            else self.ranking_snapshot(run.strategy, run.top_n, signal_date)
+        )
+        return latest, confirmed, signal
+
+    def get_latest_confirmed_rebalance(self) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+        """Keep the latest scheduled close, even before its next-session open."""
+        if self._next_rebalance[0] <= self.close_prices.index[-1]:
+            return self._next_rebalance
+        return self.rebalance_schedule[-1] if self.rebalance_schedule else None
 
     def get_next_scheduled_rebalance(self) -> tuple[pd.Timestamp, pd.Timestamp]:
         return self._next_rebalance
@@ -916,13 +951,18 @@ def save_result_artifacts(
     backtester: MonthlyBacktester,
     runs: list[StrategyRun],
     output_dir: Path,
+    *,
+    price_warning: str | None = None,
+    recovered_quotes: int = 0,
+    refresh_notice: str | None = None,
+    universe_status: dict[str, object] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, StrategyRun]:
     output_dir.mkdir(parents=True, exist_ok=True)
     summary = pd.DataFrame([run.metrics.__dict__ for run in runs]).sort_values(
         by=["total_return", "cagr"],
         ascending=False,
     )
-    summary.to_csv(output_dir / "backtest_summary.csv", index=False)
+    summary.to_csv(output_dir / "backtest_summary.csv", index=False, lineterminator="\n")
 
     top_n_summary = (
         summary.sort_values(
@@ -932,10 +972,10 @@ def save_result_artifacts(
         .drop_duplicates(subset=["rebalance_frequency", "top_n"], keep="first")
         .sort_values(by="total_return", ascending=False)
     )
-    top_n_summary.to_csv(output_dir / "top_n_summary.csv", index=False)
+    top_n_summary.to_csv(output_dir / "top_n_summary.csv", index=False, lineterminator="\n")
 
     equity_curves = build_equity_curves(backtester, runs)
-    equity_curves.to_csv(output_dir / "equity_curves.csv")
+    equity_curves.to_csv(output_dir / "equity_curves.csv", lineterminator="\n")
 
     plt.figure(figsize=(13, 8))
     for column in equity_curves.columns:
@@ -963,16 +1003,29 @@ def save_result_artifacts(
     )
 
     current_holdings = backtester.latest_holdings(best_run)
-    current_holdings.to_csv(output_dir / "current_model_portfolio.csv", index=False)
+    current_holdings.to_csv(output_dir / "current_model_portfolio.csv", index=False, lineterminator="\n")
 
-    ranking_date, ranking_frame = backtester.latest_ranking_snapshot(best_run.strategy, best_run.top_n)
-    ranking_frame.insert(0, "as_of", ranking_date.strftime("%Y-%m-%d"))
-    ranking_frame.to_csv(output_dir / "latest_recommendations.csv", index=False)
+    latest, _, signal = backtester.recommendation_snapshots(best_run)
+    latest.to_csv(output_dir / "latest_recommendations.csv", index=False, lineterminator="\n")
+    signal_frame = signal if signal is not None else latest.iloc[:0]
+    signal_frame.to_csv(output_dir / SIGNAL_RECOMMENDATIONS_FILE, index=False, lineterminator="\n")
 
+    best_run.trade_log.to_csv(output_dir / "trade_log.csv", index=False, lineterminator="\n")
+    best_run.portfolio_history.to_csv(output_dir / "monthly_portfolio_history.csv", index=False, lineterminator="\n")
+    best_run.rebalance_summary.to_csv(output_dir / "rebalance_summary.csv", index=False, lineterminator="\n")
 
-
-    best_run.trade_log.to_csv(output_dir / "trade_log.csv", index=False)
-    best_run.portfolio_history.to_csv(output_dir / "monthly_portfolio_history.csv", index=False)
-    best_run.rebalance_summary.to_csv(output_dir / "rebalance_summary.csv", index=False)
-
+    # Keep the price validation status alongside the CSVs when a later
+    # Streamlit session restores the saved result rather than recalculating it.
+    (output_dir / RESULT_DATA_STATUS_FILE).write_text(
+        json.dumps({
+            "schema_version": RESULT_SCHEMA_VERSION,
+            "latest_market_date": backtester.close_prices.index[-1].date().isoformat(),
+            "price_warning": price_warning,
+            "recovered_quotes": recovered_quotes,
+            "refresh_notice": refresh_notice,
+            "universe_status": universe_status,
+        }, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+        newline="\n",
+    )
     return summary, top_n_summary, best_run

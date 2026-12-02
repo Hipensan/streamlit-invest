@@ -7,9 +7,36 @@ import pandas as pd
 
 
 @lru_cache(maxsize=16)
+def _nyse_calendar(first_year: int, last_year: int):
+    return xcals.get_calendar("XNYS", start=f"{first_year}-01-01", end=f"{last_year}-12-31")
+
+
 def _nyse_sessions(first_year: int, last_year: int) -> pd.DatetimeIndex:
-    calendar = xcals.get_calendar("XNYS", start=f"{first_year}-01-01", end=f"{last_year}-12-31")
-    return calendar.sessions
+    return _nyse_calendar(first_year, last_year).sessions
+
+
+def latest_completed_session(
+    end_date: str | pd.Timestamp | None = None,
+    *,
+    now: pd.Timestamp | None = None,
+) -> pd.Timestamp:
+    """Latest NYSE session whose regular close has passed, on or before end_date."""
+    now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    now = now.tz_localize("UTC") if now.tz is None else now.tz_convert("UTC")
+    market_today = now.tz_convert("America/New_York").tz_localize(None).normalize()
+    limit = market_today if end_date is None else min(
+        market_today, pd.Timestamp(end_date).tz_localize(None).normalize()
+    )
+    calendar = _nyse_calendar(limit.year - 1, limit.year + 1)
+    session = calendar.date_to_session(limit, direction="previous")
+    if calendar.session_close(session) > now:
+        session = calendar.previous_session(session)
+    return session
+
+
+def session_close_time(session: pd.Timestamp) -> pd.Timestamp:
+    calendar = _nyse_calendar(session.year - 1, session.year + 1)
+    return calendar.session_close(session)
 
 
 def rebalance_dates(

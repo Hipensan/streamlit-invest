@@ -162,6 +162,9 @@ def main() -> None:
 
     universe_snapshot = fetch_sp500_snapshot()
     persist_universe_snapshot(universe_snapshot, output_dir / "sp500_snapshot.csv")
+    print(f"S&P 500 list: {universe_snapshot.source}, verified at {universe_snapshot.verified_at or 'unknown'}")
+    if universe_snapshot.warning:
+        print(f"Universe warning: {universe_snapshot.warning}")
 
     tickers = sorted(set(universe_snapshot.tickers + CONTROL_TICKERS))
     price_bundle = load_or_refresh_price_cache(
@@ -171,11 +174,19 @@ def main() -> None:
         cache_path=cache_dir / "price_history.parquet",
         force_refresh=args.force_refresh,
     )
+    if price_bundle.warning:
+        print(f"Price data warning: {price_bundle.warning}")
+    if price_bundle.refresh_notice:
+        print(f"Price refresh notice: {price_bundle.refresh_notice}")
+    if price_bundle.recovered_quotes:
+        print(f"Recovered latest closes from regular-session closing quotes: {price_bundle.recovered_quotes}")
     open_prices = price_bundle.open_prices
     close_prices = price_bundle.close_prices
     volume_prices = price_bundle.volume_prices
 
     available_universe = [ticker for ticker in universe_snapshot.tickers if ticker in close_prices.columns]
+    if len(close_prices) < 2 or not available_universe or any(ticker not in close_prices.columns for ticker in CONTROL_TICKERS):
+        raise ValueError("Insufficient valid market closing data for the requested period.")
     open_prices = open_prices.loc[:, available_universe + CONTROL_TICKERS]
     close_prices = close_prices.loc[:, available_universe + CONTROL_TICKERS]
     volume_prices = volume_prices.loc[:, available_universe + CONTROL_TICKERS]
@@ -202,7 +213,12 @@ def main() -> None:
         rebalance_frequencies=rebalance_frequencies,
         strategy_names=strategy_names,
     )
-    summary, top_n_summary, best_run = save_result_artifacts(backtester, runs, output_dir)
+    summary, top_n_summary, best_run = save_result_artifacts(
+        backtester, runs, output_dir,
+        price_warning=price_bundle.warning, recovered_quotes=price_bundle.recovered_quotes,
+        refresh_notice=price_bundle.refresh_notice,
+        universe_status=universe_snapshot.status(),
+    )
 
     latest_market_date = close_prices.index[-1].strftime("%Y-%m-%d")
     best_row = summary.iloc[0]
@@ -353,7 +369,7 @@ def write_report(
         ]
     )
     report_path = output_dir / "latest_report.md"
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
 def build_eligibility_map(metadata: pd.DataFrame, universe: list[str]) -> dict[str, pd.Timestamp]:
